@@ -52,6 +52,39 @@ quirks   = ["function-tools-only", "flat-assistant-content",
     ]);
   });
 
+  it("parses tier rules into the provider and keeps its other keys", () => {
+    const text = `
+[providers.zai]
+base_url = "https://api.z.ai/v4"
+env_key  = "ZAI_API_KEY"
+
+[providers.zai.tiers]
+flagship = ["glm", "kimi*"]
+fast     = ["glm-flash"]
+
+[providers.ollama]
+base_url = "https://ollama.com/v1"
+`;
+    const result = parseRegistry(text);
+    assert.deepStrictEqual(result.providers.zai.tiers, { flagship: ["glm", "kimi*"], fast: ["glm-flash"] });
+    assert.strictEqual(result.providers.zai.env_key, "ZAI_API_KEY");
+    assert.strictEqual(result.providers.ollama.tiers, undefined);
+    assert.strictEqual(result.providers.ollama.base_url, "https://ollama.com/v1");
+  });
+
+  it("ignores keys of sections it does not know", () => {
+    const text = `
+[providers.zai]
+base_url = "https://api.z.ai/v4"
+
+[something.else]
+base_url = "https://wrong.example"
+`;
+    const result = parseRegistry(text);
+    assert.strictEqual(result.providers.zai.base_url, "https://api.z.ai/v4");
+    assert.deepStrictEqual(Object.keys(result.providers), ["zai"]);
+  });
+
   it("strips inline comments", () => {
     const text = `
 [providers.zai]

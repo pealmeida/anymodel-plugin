@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,9 +18,13 @@ const LIVE_SKIP = LIVE ? false : "set ANYMODEL_LIVE_TESTS=1 to run live provider
 // (directly, or via an env file the server auto-loads at startup).
 const CREDENTIAL_ENV_KEYS = ["ANYMODEL_ENV_FILE", "ZAI_API_KEY", "OLLAMA_API_KEY", "OPENCODE_API_KEY"];
 
+const HERMETIC_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "anymodel-test-cache-"));
+
 function hermeticEnv() {
   const env = { ...process.env };
   for (const key of CREDENTIAL_ENV_KEYS) delete env[key];
+  // Keep the model catalog cache out of the developer's real cache directory.
+  env.ANYMODEL_CACHE_DIR = HERMETIC_CACHE_DIR;
   return env;
 }
 

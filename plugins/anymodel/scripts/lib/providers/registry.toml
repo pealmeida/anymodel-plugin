@@ -1,21 +1,49 @@
 # Any Model Plugin — Provider registry (shippable defaults, user-editable)
 # See ARCHITECTURE.md §4 for design rationale and quirk pipeline details.
+#
+# metadata_id  provider key in the public model database (models.dev) used to
+#              enrich the catalog with release dates, deprecation status, tool
+#              support and price. Optional: without it the base_url is matched.
+#
+# [providers.<id>.tiers]  optional, ordered lineage globs per tier slot. The
+#              first glob that has a usable model wins; the newest release of
+#              that line is selected. When nothing matches, `@flagship` and
+#              `@fast` fall back to automatic classification, so new lines are
+#              picked up without editing this file. Custom tier names are
+#              allowed (e.g. `review = ["kimi*"]` -> `<provider>/@review`).
 
 [providers.zai]
-base_url = "https://api.z.ai/api/coding/paas/v4"
-env_key  = "ZAI_API_KEY"
-wire     = "chat"
-quirks   = ["function-tools-only", "flat-assistant-content", "strict-tool-adjacency"]
+base_url    = "https://api.z.ai/api/coding/paas/v4"
+env_key     = "ZAI_API_KEY"
+wire        = "chat"
+metadata_id = "zai-coding-plan"
+quirks      = ["function-tools-only", "flat-assistant-content", "strict-tool-adjacency"]
+
+[providers.zai.tiers]
+flagship = ["glm"]
+fast     = ["glm-flash"]
 
 [providers.ollama]
-base_url = "https://ollama.com/v1"
-env_key  = "OLLAMA_API_KEY"
-wire     = "chat"
-quirks   = []
+base_url    = "https://ollama.com/v1"
+env_key     = "OLLAMA_API_KEY"
+wire        = "chat"
+metadata_id = "ollama-cloud"
+quirks      = []
+
+# Lines validated agentically on Ollama Cloud come first (ARCHITECTURE.md §1).
+[providers.ollama.tiers]
+flagship = ["minimax", "gpt-oss"]
+fast     = ["minimax-flash"]
 
 [providers.opencode-go]
-base_url = "https://opencode.ai/zen/go/v1"
-env_key  = "OPENCODE_API_KEY"
-wire     = "chat"
-quirks   = ["function-tools-only", "flat-assistant-content", "strict-tool-adjacency",
-            "empty-choices-chunks"]
+base_url    = "https://opencode.ai/zen/go/v1"
+env_key     = "OPENCODE_API_KEY"
+wire        = "chat"
+metadata_id = "opencode-go"
+quirks      = ["function-tools-only", "flat-assistant-content", "strict-tool-adjacency",
+               "empty-choices-chunks"]
+
+# Lines validated agentically on this plan come first (ARCHITECTURE.md §1).
+[providers.opencode-go.tiers]
+flagship = ["glm", "kimi*", "qwen-max", "deepseek-pro"]
+fast     = ["glm-flash", "qwen-flash", "deepseek-flash"]

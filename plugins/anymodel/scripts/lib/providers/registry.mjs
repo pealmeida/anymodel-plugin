@@ -2,8 +2,9 @@
  * Provider registry loader.
  *
  * Parses registry.toml (a deliberate TOML subset: [providers.<id>] sections,
- * string values, and string arrays that may span lines) without external
- * dependencies. User overrides can be layered later (ARCHITECTURE.md §6).
+ * optional [providers.<id>.tiers] subsections, string values, and string
+ * arrays that may span lines) without external dependencies. User overrides
+ * can be layered later (ARCHITECTURE.md §6).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -62,8 +63,24 @@ export function parseRegistry(text) {
 
     const section = line.match(/^\[providers\.([A-Za-z0-9_-]+)\]$/);
     if (section) {
-      current = {};
+      current = providers[section[1]] ?? {};
       providers[section[1]] = current;
+      continue;
+    }
+
+    // [providers.<id>.tiers]: tier name -> ordered lineage globs (resolve.mjs).
+    const tiers = line.match(/^\[providers\.([A-Za-z0-9_-]+)\.tiers\]$/);
+    if (tiers) {
+      providers[tiers[1]] ??= {};
+      providers[tiers[1]].tiers ??= {};
+      current = providers[tiers[1]].tiers;
+      continue;
+    }
+
+    // Any other section is not ours; ignore its keys instead of attaching
+    // them to the previous provider.
+    if (/^\[.*\]$/.test(line)) {
+      current = null;
       continue;
     }
 

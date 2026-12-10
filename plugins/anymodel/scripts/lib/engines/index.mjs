@@ -118,6 +118,41 @@ export function engineIds() {
 }
 
 /**
+ * Resolve the requested `--model` against the provider catalog before any
+ * engine sees it: tier/lineage selectors become a concrete id, and an exact id
+ * the provider has dropped is replaced by its same-line/same-tier successor
+ * (providers/resolve.mjs). Engine-native model names pass through untouched.
+ *
+ * @returns {Promise<{ resolution: object|null, error: string|null }>}
+ */
+async function resolveRequestedModel(options, engineId) {
+  if (!options.model) return { resolution: null, error: null };
+  const { resolveModelSpec } = await import("../providers/resolve.mjs");
+  try {
+    const resolution = await resolveModelSpec(String(options.model));
+    if (resolution.notice) process.stderr.write(`[${engineId}] model: ${resolution.notice}\n`);
+    return { resolution, error: null };
+  } catch (error) {
+    return { resolution: null, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Fields describing which model ran, for command result payloads. `model` is
+ * the model that actually ran; `requestedModel` and `modelResolution` appear
+ * only when that differs from what was asked for. `ranModel` is set by engines
+ * that switched model during the turn (provider rejected the first choice).
+ */
+function modelFields(options, resolution, ranModel = null) {
+  const requested = options.model ? String(options.model) : null;
+  const resolved = resolution?.resolved ?? requested;
+  const model = ranModel ?? resolved;
+  if (model === requested) return { model };
+  const modelResolution = model !== resolved ? "replaced-unavailable" : resolution.reason;
+  return { model, requestedModel: requested, modelResolution };
+}
+
+/**
  * Dispatch a turn command from the companion CLI to an engine adapter.
  *
  * Engine selection: explicit `--engine`, else "codex" (the only engine that can
@@ -151,15 +186,20 @@ export async function dispatchTurn(input) {
     if (message) process.stderr.write(`[${engineId}] ${message}\n`);
   };
 
+  const { resolution, error: resolveError } = await resolveRequestedModel(options, engineId);
+  if (resolveError) {
+    return { ok: false, command, engine: engineId, model: String(options.model), status: "error", message: resolveError };
+  }
+
   if (command === "review" || command === "adversarial-review") {
-    return runReviewCommand({ command, cwd, options, prompt, engineId, engine, onEvent });
+    return runReviewCommand({ command, cwd, options, prompt, engineId, engine, onEvent, resolution });
   }
 
   const result = await engine.startTurn(
     {
       cwd,
       prompt,
-      model: options.model ? String(options.model) : null,
+      model: resolution?.resolved ?? null,
       effort: options.effort ? String(options.effort) : null,
       sandbox: options.write ? "workspace-write" : "read-only",
       resumeThreadRef: options.resume ? String(options.resume) : null,
@@ -172,7 +212,7 @@ export async function dispatchTurn(input) {
     ok: result.status === "completed",
     command,
     engine: engineId,
-    model: options.model ?? null,
+    ...modelFields(options, resolution, result.model ?? null),
     status: result.status,
     finalMessage: result.finalMessage,
     threadRef: result.threadRef,
@@ -186,7 +226,7 @@ export async function dispatchTurn(input) {
  * - everything else -> portable schema review (adversarial template + JSON
  *   schema, read-only sandbox). Focus text only applies to adversarial-review.
  */
-async function runReviewCommand({ command, cwd, options, prompt, engineId, engine, onEvent }) {
+async function runReviewCommand({ command, cwd, options, prompt, engineId, engine, onEvent, resolution }) {
   const { buildSchemaReview, parseReviewOutput, resolveTarget, toNativeReviewTarget } = await import(
     "../review.mjs"
   );
@@ -202,7 +242,8 @@ async function runReviewCommand({ command, cwd, options, prompt, engineId, engin
   }
 
   const target = resolveTarget(cwd, { base: options.base, scope: options.scope });
-  const model = options.model ? String(options.model) : null;
+  const model = resolution?.resolved ?? null;
+  const modelInfo = modelFields(options, resolution);
   const capabilities = engine.capabilities?.() ?? {};
 
   if (command === "review" && capabilities.nativeReview && typeof engine.startReview === "function") {
@@ -218,7 +259,7 @@ async function runReviewCommand({ command, cwd, options, prompt, engineId, engin
       ok: result.status === "completed",
       command,
       engine: engineId,
-      model,
+      ...modelInfo,
       status: result.status,
       targetLabel: target.label,
       review: result.finalMessage,
@@ -255,7 +296,7 @@ async function runReviewCommand({ command, cwd, options, prompt, engineId, engin
     ok: result.status === "completed",
     command,
     engine: engineId,
-    model,
+    ...modelInfo,
     status: result.status,
     targetLabel: target.label,
     review: parsed.parsed ?? null,

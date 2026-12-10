@@ -6,13 +6,22 @@
  * write_file or exec_command tools; results are appended to the conversation and sent
  * back until the model returns a final message or the iteration budget is exhausted.
  *
- * Model selection is registry-prefixed (e.g. "zai/glm-5.2"); the prefix is stripped
- * before the upstream request. Auth is taken from the provider's env_key.
+ * Model selection is registry-prefixed (e.g. "zai/glm-5.4" or a selector such as
+ * "zai/@flagship"); the prefix is stripped before the upstream request. Auth is
+ * taken from the provider's env_key. When the provider rejects the model as
+ * unavailable, the turn retries once on its catalog replacement.
  */
 import { execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { loadRegistry, resolveModelProvider } from "../providers/registry.mjs";
+import {
+  confirmReplacement,
+  findReplacement,
+  isModelUnavailableError,
+  isSelector,
+  resolveModelSpec
+} from "../providers/resolve.mjs";
 import { buildProviderHeaders } from "../providers/session.mjs";
 
 const MAX_ITERATIONS = 12;
@@ -239,7 +248,10 @@ async function chatCompletion(providerId, baseUrl, apiKey, messages, tools) {
 
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`HTTP ${res.status}: ${text}`);
+    const error = new Error(`HTTP ${res.status}: ${text}`);
+    error.status = res.status;
+    error.body = text;
+    throw error;
   }
   return res.json();
 }
@@ -288,16 +300,26 @@ const directEngine = {
   /** @type {(req: TurnRequest, onEvent: TurnEventSink) => Promise<TurnResult>} */
   async startTurn(req, onEvent) {
     const sink = onEvent || (() => {});
-    const modelSpec = String(req.model || "").trim();
-    const resolved = resolveModelProvider(modelSpec, loadRegistry());
+    const requestedSpec = String(req.model || "").trim();
+    const resolved = resolveModelProvider(requestedSpec, loadRegistry());
     if (!resolved) {
-      throw new Error(`Model must be registry-prefixed (e.g. zai/...); got "${modelSpec}"`);
+      throw new Error(`Model must be registry-prefixed (e.g. zai/...); got "${requestedSpec}"`);
     }
-    const upstreamModel = modelSpec.slice(resolved.providerId.length + 1);
     const apiKey = process.env[resolved.provider.env_key];
     if (!apiKey) {
       throw new Error(`Provider ${resolved.providerId} requires ${resolved.provider.env_key}`);
     }
+    // The CLI dispatcher resolves selectors before calling an engine; do it
+    // here too so the engine also works when driven directly.
+    const modelSpec = isSelector(requestedSpec)
+      ? (await resolveModelSpec(requestedSpec)).resolved
+      : requestedSpec;
+    let upstreamModel = modelSpec.slice(resolved.providerId.length + 1);
+    // At most one substitution per turn. The rejected model is only recorded
+    // as blocked once its replacement has answered, so a bad key or endpoint
+    // never marks healthy models as unavailable.
+    let substituted = false;
+    let pendingBlock = null;
 
     sink({ phase: "start", message: "Starting direct turn", kind: "agentMessage" });
 
@@ -315,8 +337,32 @@ const directEngine = {
 
     for (let iteration = 0; iteration < MAX_ITERATIONS; iteration += 1) {
       messages.modelHint = upstreamModel;
-      const completion = await chatCompletion(resolved.providerId, resolved.provider.base_url, apiKey, messages, tools);
+      let completion;
+      try {
+        completion = await chatCompletion(resolved.providerId, resolved.provider.base_url, apiKey, messages, tools);
+      } catch (error) {
+        delete messages.modelHint;
+        // The provider says this model is gone or not on this plan: switch
+        // once to its same-line/same-tier replacement and retry the call.
+        if (substituted || !isModelUnavailableError(error.status, error.body)) throw error;
+        const replacement = await findReplacement(requestedSpec, upstreamModel);
+        if (!replacement) throw error;
+        substituted = true;
+        pendingBlock = { modelId: upstreamModel, reason: error.message };
+        sink({
+          phase: "update",
+          message: `Model ${upstreamModel} unavailable; switching to ${replacement.modelId}`,
+          kind: "agentMessage"
+        });
+        upstreamModel = replacement.modelId;
+        iteration -= 1;
+        continue;
+      }
       delete messages.modelHint;
+      if (pendingBlock) {
+        confirmReplacement(resolved.providerId, pendingBlock.modelId, pendingBlock.reason);
+        pendingBlock = null;
+      }
 
       const choice = completion.choices?.[0];
       const message = choice?.message || {};
@@ -355,6 +401,7 @@ const directEngine = {
       return {
         status: "completed",
         finalMessage,
+        model: `${resolved.providerId}/${upstreamModel}`,
         reasoningSummary: [],
         touchedFiles: Array.from(touchedFiles),
         threadRef: "",

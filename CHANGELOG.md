@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Model catalog with automatic updates (`lib/providers/catalog.mjs`, `lineage.mjs`,
+  `resolve.mjs`). Each provider's `/models` list is discovered, cached and diffed; models are
+  grouped into lines and tiers from their ids, enriched with models.dev metadata when available.
+- Model selectors accepted wherever `--model` is: `<provider>/@<tier>` (`zai/@flagship`,
+  `zai/@fast`, custom tiers) and `<provider>/<line>@latest` (`zai/glm@latest`). They follow
+  new releases with no configuration change.
+- Automatic replacement of removed models: an exact id the provider dropped resolves to the
+  newest release of the same line, or the same tier. A model rejected at call time is retried
+  once on its replacement (shim and `direct` engine).
+- `ANYMODEL_MODEL_UPDATES` policy for exact ids: `heal` (default), `auto`, `pin`. Also
+  `ANYMODEL_CATALOG_TTL`, `ANYMODEL_BLOCK_TTL`, `ANYMODEL_METADATA`, `ANYMODEL_METADATA_URL`,
+  `ANYMODEL_CACHE_DIR`.
+- `resolve <spec>` CLI command; `[providers.<id>.tiers]` rules and `metadata_id` in
+  `registry.toml`.
+
+### Changed
+- `models` syncs the catalog and additionally reports tier slots, per-model
+  lineage/tier/status, and what was added, removed, deprecated or restored. Existing JSON
+  fields are unchanged.
+- Turn results report the model that actually ran in `model`, and add `requestedModel` and
+  `modelResolution` when it differs from the request.
+- A `delegate`/`review` call with a registry-prefixed model and a stale catalog now makes one
+  `/models` request (8 s timeout, falls back to the cached list) before the turn.
+- The registry parser ignores sections it does not know instead of attaching their keys to the
+  previous provider.
+
 ## [0.3.1] - 2026-08-08
 
 ### Added

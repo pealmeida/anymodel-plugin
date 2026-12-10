@@ -142,6 +142,63 @@ Transforms applied to outbound chat payloads / inbound streams, keyed by registr
 
 Default-on where harmless; all covered by replay tests (below).
 
+### Model catalog and automatic updates
+
+Model ids change faster than this repo ships: a provider adds `glm-5.4`, deprecates `glm-5.2`,
+then removes it. Nothing in the runtime hardcodes a model id; three modules under
+`lib/providers/` keep a spec valid across those changes.
+
+```
+--model spec ─▶ resolve.mjs ─▶ concrete id ─▶ engine / shim ─▶ provider
+                    │                              │
+                    ▼                              │ "model not found"
+               catalog.mjs  ◀── block + re-resolve ┘
+              (cache + diff)
+                    │
+       provider /models (availability)   models.dev (release date, status, tools, price)
+```
+
+**catalog.mjs — discovery.** `syncProvider` reads the provider's `/models` (the source of
+truth for what the key can invoke), merges optional public metadata from models.dev, and
+diffs against the previous snapshot. Added / removed / deprecated / restored models and
+tier-slot moves are appended to an event log. The snapshot lives in one JSON file
+(`$CLAUDE_PLUGIN_DATA/catalog`, else `~/.cache/anymodel`), is reused for 6 h, and is refreshed
+on use; there is no daemon. Failure modes are explicit: a failed sync falls back to the last
+snapshot and backs off 5 min; an empty or >50 % shorter list is treated as a bad response and
+never produces removals; metadata is enrichment only and can be turned off.
+
+**lineage.mjs — classification.** `parseModelId` strips versions, sizes, dates and prerelease
+markers from an id; what remains is the *lineage* key. `glm-5.2`/`glm-5.3`/`glm-5.4` → `glm`;
+`glm-5.3-flash` → `glm-flash`; `kimi-k3.1-pro` → `kimi-pro`; `gpt-oss:120b` → `gpt-oss`. A new
+release of a known line is therefore recognised with no table to maintain. Tier is `fast` when
+the name says so (`flash`, `mini`, `nano`, `lite`, `air`, `haiku`, …) or the known price is
+≤ $0.25/Mtok, else `flagship`.
+
+**resolve.mjs — selection.** Spec forms: exact id (`zai/glm-5.4`), lineage
+(`zai/glm@latest`), tier slot (`zai/@flagship`). Selection prefers active over deprecated,
+stable over prerelease, then the highest version in a line, then the most recent line. It never
+auto-selects embedding/image/audio models, models without tool support, `free`/`contributor`
+channels, or blocked models. Tier slots read `[providers.<id>.tiers]` (ordered lineage globs,
+first with a usable model wins) and fall back to classification so a slot never dead-ends.
+
+| Event | Selector (`@tier`, `@latest`) | Exact id, `heal` (default) | Exact id, `auto` | Exact id, `pin` |
+|---|---|---|---|---|
+| Newer release in the line | moves to it | unchanged | moves to it | unchanged |
+| Model deprecated (metadata) | moves off it | unchanged + notice naming the successor | moves off it | unchanged |
+| Model removed from `/models` | moves to next | same line, else same tier | same line, else same tier | unchanged (call fails) |
+| Provider rejects it at call time | retry once on replacement | retry once on replacement | retry once on replacement | error surfaces |
+
+Policy is `ANYMODEL_MODEL_UPDATES`. Two rules keep substitution conservative: an exact id is
+replaced only on evidence (the catalog saw it disappear, or the provider rejected it; an id the
+catalog never listed passes through), and a rejected model is blocked (6 h) only after its
+replacement actually answered, so a wrong key or endpoint cannot poison the catalog.
+
+Resolution happens once in `dispatchTurn` (all engines), again in the shim (Codex configured
+directly against it, plus the call-time retry), and the `direct` engine has its own call-time
+retry. Every substitution goes to stderr and into the result payload (`model`,
+`requestedModel`, `modelResolution`). Engine-native model names (no registry prefix) are not
+touched: the engine's own CLI owns those.
+
 ## 5. Commands (surface)
 
 | Command | Notes |
@@ -153,7 +210,8 @@ Default-on where harmless; all covered by replay tests (below).
 | `/anymodel:review` | native reviewer when engine supports it, else schema-review; `--base <ref>` |
 | `/anymodel:adversarial-review` | portable prompt-template + JSON-schema review, read-only sandbox — works on every engine |
 | `/anymodel:status` / `result` / `cancel` | unchanged job lifecycle |
-| `/anymodel:models` | NEW: probe registry endpoints' `/models`, show what each key can actually invoke (plan verification built in) |
+| `/anymodel:models` | sync the catalog from registry endpoints' `/models`; show what each key can invoke, tier slots, and changes since the last sync |
+| `companion.mjs resolve <spec>` | CLI only: show which concrete model a spec resolves to right now |
 | `/anymodel:setup` | detect engines, probe providers, manage optional Stop review gate |
 
 Keep upstream's forwarder-subagent discipline: the subagent makes exactly one Bash call to the
@@ -170,6 +228,11 @@ CLI flags  >  env vars  >  <repo>/.anymodel.toml  >  ~/.config/anymodel/config.t
 
 Config carries: default engine, default model per engine, provider registry overrides,
 aliases, review-gate toggle, bridge mode.
+
+Implemented today: CLI flags, env vars (including `ANYMODEL_MODEL_UPDATES`,
+`ANYMODEL_CATALOG_TTL`, `ANYMODEL_BLOCK_TTL`, `ANYMODEL_METADATA`, `ANYMODEL_METADATA_URL`,
+`ANYMODEL_CACHE_DIR`) and the shipped `registry.toml`. The two config files are not loaded yet,
+so custom tier rules currently mean editing `registry.toml`.
 
 ## 7. Security & sandboxing honesty
 
@@ -205,7 +268,8 @@ anymodel-plugin/
 │       └── lib/
 │           ├── core/                    # lifted upstream: args, state, jobs, git, render…
 │           ├── engines/                 # engine.d.ts + codex.mjs, claude.mjs, direct.mjs
-│           ├── providers/               # registry.mjs, quirks.mjs, shim.mjs, shim-server.mjs
+│           ├── providers/               # registry.mjs, quirks.mjs, shim.mjs, shim-server.mjs,
+│           │                            # catalog.mjs, lineage.mjs, resolve.mjs (model updates)
 │           └── review.mjs               # review orchestration
 └── tests/
 ```
@@ -221,6 +285,10 @@ anymodel-plugin/
   dependency; replay-fixture regression suite.
 - **Phase 3 (Done)**: plugin command surface + runner agent; `models`/`setup`; `direct` engine; local marketplace install.
 - **Phase 4 (In progress)**: semantic `/anymodel:*` chains for guided provider/model selection before delegation or adversarial review.
+- **Phase 5 (Done)**: model catalog with automatic updates: per-provider discovery and cache,
+  lineage/tier classification, `@tier` and `@latest` selectors, replacement of removed or
+  rejected models. Open: user-level registry overlay (§6), canary verification of a newly
+  listed model before a slot moves to it.
 
 ## 11. Risks
 
@@ -229,6 +297,10 @@ anymodel-plugin/
 | `thread/start` config map is unofficial | version-pin codex; loopback feature-detect; CODEX_HOME fallback |
 | LiteLLM upgrades erase patches | Phase 2 builtin shim; until then pin version + patch-apply script |
 | Provider quirk drift | quirk registry + replay fixtures; `/anymodel:models` probes |
+| Model ids go stale (new release, deprecation, removal) | catalog + lineage/tier resolution; call-time retry on "model not found" |
+| A slot moves to a model that misbehaves with this harness (tool calling, quirks) | tier rules list validated lines first; `pin`/exact id as escape hatch; canary verification is open work |
+| Lineage heuristic misgroups an unusual id | affects selectors only, never an exact id that exists; override with tier rules; `resolve` shows the decision |
+| models.dev unavailable or wrong | enrichment only: availability always comes from the provider; `ANYMODEL_METADATA=off` |
 | Upstream codex-plugin-cc evolves | vendored fork of `lib/core` with sync log; keep file structure parallel to ease diffing |
 | Engines' CLI protocols change (claude stream-json, codex app-server) | adapter-level version gates in `detect()` |
 ```

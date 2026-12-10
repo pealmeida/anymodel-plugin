@@ -27,6 +27,7 @@ const COMMANDS = new Set([
   "result",
   "cancel",
   "models",
+  "resolve",
   "setup",
   "shim"
 ]);
@@ -64,8 +65,14 @@ Commands:
   status                Show active and recent jobs
   result                Show a finished job result
   cancel                Cancel an active job
-  models                Probe configured model providers
+  models                Sync the model catalog and show each provider's models and tier slots
+  resolve <spec>        Show which model a spec resolves to (e.g. zai/@flagship, zai/glm@latest)
   setup                 Check local engine/provider setup
+
+Model specs:
+  <provider>/<model-id>         exact id; replaced automatically if the provider retires it
+  <provider>/<line>@latest      newest release of a model line (zai/glm@latest)
+  <provider>/@<tier>            best current model of a tier (zai/@flagship, zai/@fast)
 `;
 }
 
@@ -427,28 +434,132 @@ async function handleShim(argv) {
 }
 
 
+/**
+ * `models`: query every provider live, update the catalog cache, and report
+ * what each key can invoke, which model each tier slot points at, and what
+ * changed since the previous sync.
+ */
 async function handleModels(parsed) {
   const { loadRegistry } = await import("./lib/providers/registry.mjs");
-  const { probeAllProviders } = await import("./lib/providers/probe.mjs");
+  const { loadCatalog, saveCatalog, syncProvider, isBlocked, recordSlot } = await import("./lib/providers/catalog.mjs");
+  const { parseModelId, tierOf } = await import("./lib/providers/lineage.mjs");
+  const { knownTiers, parseSpec, resolveInCatalog, updatePolicy } = await import("./lib/providers/resolve.mjs");
+
   const registry = loadRegistry();
-  let results = await probeAllProviders(registry, process.env);
-  if (parsed.options.provider) {
-    results = results.filter((r) => r.providerId === parsed.options.provider);
-  }
+  const catalog = loadCatalog(process.env);
+  const now = Date.now();
+  const selected = Object.entries(registry.providers ?? {}).filter(
+    ([id]) => !parsed.options.provider || id === parsed.options.provider
+  );
+
+  const synced = await Promise.all(
+    selected.map(([id, provider]) => syncProvider(id, provider, { catalog, save: false, now }))
+  );
+
+  const results = selected.map(([providerId, provider], index) => {
+    const sync = synced[index];
+    const entry = sync.entry;
+    const slots = {};
+    if (entry) {
+      for (const tier of knownTiers(provider)) {
+        try {
+          const resolution = resolveInCatalog({ parsed: parseSpec(`${providerId}/@${tier}`), entry, provider, now });
+          slots[tier] = resolution.modelId;
+          if (sync.ok) recordSlot(catalog, providerId, tier, resolution.modelId, now);
+        } catch {
+          slots[tier] = null;
+        }
+      }
+    }
+    const details = Object.entries(entry?.models ?? {}).map(([id, attrs]) => {
+      const info = parseModelId(id);
+      return {
+        id,
+        lineage: info.lineage,
+        tier: tierOf(info, attrs),
+        status: attrs.status ?? "active",
+        releaseDate: attrs.releaseDate ?? null,
+        blocked: isBlocked(entry, id, now)
+      };
+    });
+    return {
+      providerId,
+      ok: sync.ok,
+      keyPresent: sync.keyPresent,
+      models: sync.ok ? Object.keys(entry.models) : [],
+      error: sync.error,
+      stale: !sync.ok && Boolean(entry),
+      slots,
+      changes: sync.changes,
+      warning: entry?.warning ?? null,
+      catalog: details
+    };
+  });
+  // Nothing to persist when no provider answered and none was cached before.
+  if (synced.some((sync) => sync.ok || sync.entry)) saveCatalog(catalog, process.env);
+
+  const providerIds = new Set(selected.map(([id]) => id));
+  const recentEvents = catalog.events.filter((event) => providerIds.has(event.provider)).slice(-10);
+
   if (parsed.options.json) {
-    printJson({ ok: true, command: "models", providers: results });
+    printJson({ ok: true, command: "models", policy: updatePolicy(process.env), providers: results, recentEvents });
     return;
   }
+
   const lines = ["# AnyModel Providers", ""];
   for (const r of results) {
     lines.push(`## ${r.providerId} ${r.ok ? "✓" : "✗"}${r.keyPresent ? "" : " (no API key set)"}`);
-    if (r.ok) {
-      lines.push(r.models.join(", "));
-    } else if (r.error) {
-      lines.push(`error: ${r.error}`);
+    if (!r.ok && r.error) lines.push(`error: ${r.error}${r.stale ? " (showing the last synced catalog)" : ""}`);
+    if (r.warning) lines.push(`warning: ${r.warning}`);
+    for (const [tier, modelId] of Object.entries(r.slots)) {
+      if (modelId) lines.push(`${r.providerId}/@${tier} -> ${modelId}`);
+    }
+    const listed = r.catalog.map((m) => {
+      const marks = [m.status === "deprecated" ? "deprecated" : null, m.blocked ? "blocked" : null].filter(Boolean);
+      return marks.length > 0 ? `${m.id} (${marks.join(", ")})` : m.id;
+    });
+    if (listed.length > 0) lines.push(listed.join(", "));
+    const { added, removed, deprecated, restored } = r.changes;
+    if (added.length > 0) lines.push(`new: ${added.join(", ")}`);
+    if (removed.length > 0) lines.push(`removed: ${removed.join(", ")}`);
+    if (deprecated.length > 0) lines.push(`newly deprecated: ${deprecated.join(", ")}`);
+    if (restored.length > 0) lines.push(`restored: ${restored.join(", ")}`);
+    lines.push("");
+  }
+  if (recentEvents.length > 0) {
+    lines.push("## Recent catalog changes");
+    for (const event of recentEvents) {
+      const what =
+        event.type === "slot"
+          ? `@${event.slot}: ${event.from} -> ${event.to}`
+          : `${event.type}: ${event.model}`;
+      lines.push(`- ${event.at.slice(0, 10)} ${event.provider} ${what}`);
     }
     lines.push("");
   }
+  writeStdout(lines.join("\n"));
+}
+
+/** `resolve <spec>`: show which concrete model a spec maps to right now. */
+async function handleResolve(argv) {
+  const parsed = parseCommandArgs(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json", "refresh"]
+  });
+  const spec = parsed.positionals[0];
+  if (parsed.options.help || !spec) {
+    writeStdout("Usage: companion.mjs resolve <provider/model-id | provider/line@latest | provider/@tier> [--refresh] [--json]\n");
+    return;
+  }
+
+  const { resolveModelSpec, updatePolicy } = await import("./lib/providers/resolve.mjs");
+  const resolution = await resolveModelSpec(spec, { refresh: Boolean(parsed.options.refresh) });
+  if (parsed.options.json) {
+    printJson({ ok: true, command: "resolve", policy: updatePolicy(process.env), ...resolution });
+    return;
+  }
+  const lines = [`${resolution.requested} -> ${resolution.resolved}`, `reason: ${resolution.reason}`];
+  if (resolution.notice) lines.push(resolution.notice);
   writeStdout(lines.join("\n"));
 }
 
@@ -532,6 +643,11 @@ async function main(argv = process.argv.slice(2)) {
 
   if (command === "shim") {
     await handleShim(rest);
+    return;
+  }
+
+  if (command === "resolve") {
+    await handleResolve(rest);
     return;
   }
 

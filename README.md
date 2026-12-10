@@ -117,7 +117,7 @@ export ANYMODEL_ENV_FILE="$HOME/.anymodel.env"
 ### First delegation
 
 ```
-/anymodel:delegate --engine direct --model zai/glm-5.2 "explain the architecture of this project"
+/anymodel:delegate --engine direct --model zai/@flagship "explain the architecture of this project"
 ```
 
 > **AI agents:** every turn command accepts `--json` for machine-readable output. Use
@@ -138,7 +138,7 @@ Once installed, 11 slash commands are available:
 /anymodel:choose             Interactive chain: pick action, provider, model, then dispatch
 /anymodel:delegate-with      Delegate with guided provider/model selection
 /anymodel:review-with        Adversarial review with guided provider/model selection
-/anymodel:models             Probe configured providers for available models
+/anymodel:models             Sync the model catalog; show models, tier slots and changes
 /anymodel:setup              Check engine and provider setup
 /anymodel:status             Show active and recent jobs
 /anymodel:result             Show a finished job's output
@@ -148,7 +148,7 @@ Once installed, 11 slash commands are available:
 **Delegate a task:**
 
 ```
-/anymodel:delegate --engine codex --model zai/glm-5.2 --write "fix the flaky auth test"
+/anymodel:delegate --engine codex --model zai/@flagship --write "fix the flaky auth test"
 /anymodel:delegate --engine claude "refactor the error handling in src/api"
 /anymodel:delegate --engine direct --model ollama/qwen3-coder "add unit tests for the parser"
 ```
@@ -177,7 +177,7 @@ The same CLI powers every surface. Run it from any shell, CI pipeline, or agent:
 COMPANION="plugins/anymodel/scripts/companion.mjs"
 
 # Delegate a task
-node "$COMPANION" delegate --engine direct --model zai/glm-5.2 "explain this codebase"
+node "$COMPANION" delegate --engine direct --model zai/@flagship "explain this codebase"
 
 # Run a review
 node "$COMPANION" review --base main
@@ -185,8 +185,11 @@ node "$COMPANION" review --base main
 # Adversarial review with focus text
 node "$COMPANION" adversarial-review "audit auth and session handling"
 
-# Check available models
+# Check available models and tier slots
 node "$COMPANION" models
+
+# See which model a spec resolves to right now
+node "$COMPANION" resolve zai/@flagship
 
 # Verify setup
 node "$COMPANION" setup
@@ -228,7 +231,8 @@ The MCP server exposes 8 tools: `delegate`, `review`, `adversarial_review`, `sta
 | `choose` | Interactive action/provider/model chain | `--engine`, `--write` |
 | `delegate-with` | Delegate with guided model selection | `--engine`, `--bridge`, `--write` |
 | `review-with` | Adversarial review with guided model selection | `--engine`, `--base`, `--scope` |
-| `models` | Probe provider model lists | `--provider` |
+| `models` | Sync the model catalog; show models, tier slots and changes | `--provider`, `--json` |
+| `resolve` | Show which model a spec resolves to (CLI only) | `--refresh`, `--json` |
 | `setup` | Check engine/provider readiness | `--json` |
 | `status` | Show active/recent jobs | `--all`, `--json` |
 | `result` | Show finished job output | `--json` |
@@ -252,11 +256,36 @@ The **model** — what the harness thinks with. Configured declaratively in `reg
 
 | Provider | Models | Env key | Quirks |
 |----------|--------|---------|--------|
-| `zai` | GLM-5.2, GLM-4.6 | `ZAI_API_KEY` | function-tools-only, flat-assistant-content, strict-tool-adjacency |
-| `ollama` | qwen3-coder, gpt-oss, minimax | `OLLAMA_API_KEY` | — |
-| `opencode-go` | glm, kimi, qwen, deepseek | `OPENCODE_API_KEY` | function-tools-only, flat-assistant-content, strict-tool-adjacency, empty-choices-chunks |
+| `zai` | GLM line | `ZAI_API_KEY` | function-tools-only, flat-assistant-content, strict-tool-adjacency |
+| `ollama` | minimax, gpt-oss, and whatever the plan lists | `OLLAMA_API_KEY` | — |
+| `opencode-go` | glm, kimi, qwen, deepseek, and whatever the plan lists | `OPENCODE_API_KEY` | function-tools-only, flat-assistant-content, strict-tool-adjacency, empty-choices-chunks |
 
-Use a provider by prefixing the model: `zai/glm-5.2`, `ollama/qwen3-coder`, `opencode-go/kimi`.
+Model lists are discovered from each provider at run time, not hardcoded. Run `models` to see what your key can invoke today.
+
+### Model selection and automatic updates
+
+Prefix the model with its provider. Three forms are accepted wherever `--model` is:
+
+| Spec | Meaning | Follows new releases | Survives removal |
+|------|---------|----------------------|------------------|
+| `zai/@flagship`, `zai/@fast` | Best current model of a tier | Yes | Yes |
+| `zai/glm@latest` | Newest release of one model line | Yes | Yes, within the line |
+| `zai/glm-5.4` | Exact id | Only with `ANYMODEL_MODEL_UPDATES=auto` | Yes (default policy) |
+
+How it stays current without edits:
+
+- **Discovery.** Each provider's `/models` list is cached for 6 hours and re-synced on use. Public metadata from [models.dev](https://models.dev) adds release dates, deprecation status, tool support and price when available.
+- **Lineage.** Ids are grouped into lines by stripping versions, sizes and dates: `glm-5.2`, `glm-5.3`, `glm-5.4` are the `glm` line; `glm-5.3-flash` is `glm-flash`. A new release of a line is recognised without any table to maintain.
+- **Tiers.** `@flagship` and `@fast` come from the ordered line lists under `[providers.<id>.tiers]` in `registry.toml`, falling back to automatic classification. Add your own (`review = ["kimi*"]` gives `<provider>/@review`).
+- **Removal.** When a provider drops a model, an exact id is replaced by the newest release of the same line, or the same tier if the line is gone. If the provider rejects a model the cache still lists, the call is retried once on the replacement and the rejected model is set aside for 6 hours.
+
+Every substitution is printed to stderr and reported in the result (`model`, `requestedModel`, `modelResolution`). `models` shows what was added, removed or deprecated since the last sync.
+
+| `ANYMODEL_MODEL_UPDATES` | Exact ids |
+|--------------------------|-----------|
+| `heal` (default) | Replaced only when removed or rejected by the provider |
+| `auto` | Also moved to newer releases of the same line, and off deprecated models |
+| `pin` | Never substituted; the call fails if the model is gone |
 
 ### Adding a provider
 
@@ -289,6 +318,12 @@ CLI flags  >  env vars  >  <repo>/.anymodel.toml  >  ~/.config/anymodel/config.t
 | `OPENCODE_API_KEY` | OpenCode Go provider key |
 | `ANYMODEL_ENV_FILE` | Path to a `.env`-style file to load |
 | `ANYMODEL_BRIDGE` | Bridge mode: `builtin` (default) or `litellm` |
+| `ANYMODEL_MODEL_UPDATES` | Update policy for exact model ids: `heal` (default), `auto`, `pin` |
+| `ANYMODEL_CATALOG_TTL` | Seconds a provider's model list is cached (default `21600`) |
+| `ANYMODEL_BLOCK_TTL` | Seconds a rejected model stays out of selection (default `21600`) |
+| `ANYMODEL_METADATA` | Set to `off` to skip the models.dev metadata lookup |
+| `ANYMODEL_METADATA_URL` | Alternative metadata source in the models.dev `api.json` format |
+| `ANYMODEL_CACHE_DIR` | Where the catalog cache lives (default: plugin data dir, else `~/.cache/anymodel`) |
 | `CODEX_HOME` | Override the Codex CLI config directory (default: `~/.codex`) |
 
 ## Documentation

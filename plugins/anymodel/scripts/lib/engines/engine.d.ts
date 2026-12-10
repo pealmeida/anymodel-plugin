@@ -157,6 +157,12 @@ export interface TurnResult {
   threadRef: string;
   turnRef: string;
   stderr?: string;
+  /**
+   * Model that actually answered, when the engine knows it. Differs from the
+   * request when the provider rejected the requested model and the engine
+   * retried on its catalog replacement.
+   */
+  model?: string;
 }
 
 /**
