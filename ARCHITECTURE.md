@@ -188,10 +188,12 @@ first with a usable model wins) and fall back to classification so a slot never 
 | Model removed from `/models` | moves to next | same line, else same tier | same line, else same tier | unchanged (call fails) |
 | Provider rejects it at call time | retry once on replacement | retry once on replacement | retry once on replacement | error surfaces |
 
-Policy is `ANYMODEL_MODEL_UPDATES`. Two rules keep substitution conservative: an exact id is
+Policy is `ANYMODEL_MODEL_UPDATES`. Three rules keep substitution conservative: an exact id is
 replaced only on evidence (the catalog saw it disappear, or the provider rejected it; an id the
-catalog never listed passes through), and a rejected model is blocked (6 h) only after its
-replacement actually answered, so a wrong key or endpoint cannot poison the catalog.
+catalog never listed passes through); a never-listed id that the provider rejects (often a typo)
+may only move to a release of its own line, never to another line of the same tier, so the call
+fails instead of quietly running a different model; and a rejected model is blocked (6 h) only
+after its replacement actually answered, so a wrong key or endpoint cannot poison the catalog.
 
 Resolution happens once in `dispatchTurn` (all engines), again in the shim (Codex configured
 directly against it, plus the call-time retry), and the `direct` engine has its own call-time

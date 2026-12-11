@@ -263,6 +263,15 @@ export function resolveInCatalog({ parsed, entry, provider = {}, policy = "heal"
   const reason = removed ? "replaced-removed" : "replaced-blocked";
   if (successor) return result(parsed, successor.id, reason, { lineage: parsed.hint.lineage });
 
+  // An id the catalog never listed (often a typo) that the provider rejected
+  // may only move within its own line. Jumping to an unrelated line of the
+  // same tier would run a different model while the call reports success.
+  if (!current && !removed) {
+    const out = result(parsed, id, "exact");
+    out.notice = `${out.requested} is not in the provider's catalog and has no release in the same line; not substituted.`;
+    return out;
+  }
+
   // No sibling left in the line: fall back to the same tier.
   const tier = tierOf(parsed.hint, entry?.removed?.[id] ?? entry?.models?.[id] ?? {});
   const { best } = pickTier(candidates.filter((c) => c.id !== id), tier, provider);

@@ -162,6 +162,19 @@ describe("resolveInCatalog: a model is removed", () => {
     assert.match(resolution.notice, /no same-tier replacement/);
   });
 
+  it("never moves a rejected, never-listed id to another line", () => {
+    const entry = entryOf({ "glm-5.4": {}, "kimi-k3": {} });
+    const resolution = resolve("test/typo-model-7", entry, { exclude: ["typo-model-7"] });
+    assert.deepStrictEqual([resolution.modelId, resolution.changed], ["typo-model-7", false]);
+    assert.match(resolution.notice, /not in the provider's catalog.*not substituted/);
+  });
+
+  it("lets a rejected, never-listed id move within its own line", () => {
+    const entry = entryOf({ "glm-5.4": {}, "kimi-k3": {} });
+    const resolution = resolve("test/glm-5.9", entry, { exclude: ["glm-5.9"] });
+    assert.deepStrictEqual([resolution.modelId, resolution.reason], ["glm-5.4", "replaced-blocked"]);
+  });
+
   it("moves the tier slot to the next line in the rule list", () => {
     const entry = entryOf({ "kimi-k3": {}, "minimax-m4": {} }, { removed: removedRecord });
     const resolution = resolve("test/@flagship", entry);
@@ -332,5 +345,16 @@ describe("runtime rejection", () => {
     };
     const { fetchImpl } = fakeNetwork(["glm-5.3", "glm-5.4"]);
     assert.strictEqual(await findReplacement("test/glm-5.4", "glm-5.4", { env, registry: REGISTRY, fetchImpl }), null);
+  });
+
+  it("offers no cross-line replacement for a mistyped id", async () => {
+    const env = {
+      ANYMODEL_CACHE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "anymodel-heal-")),
+      ANYMODEL_METADATA: "off",
+      TEST_API_KEY: "key"
+    };
+    const { fetchImpl } = fakeNetwork(["glm-5.3", "kimi-k3"]);
+    const opts = { env, registry: REGISTRY, fetchImpl, now: T0 };
+    assert.strictEqual(await findReplacement("test/typo-model-7", "typo-model-7", opts), null);
   });
 });

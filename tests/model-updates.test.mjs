@@ -149,6 +149,16 @@ describe("shim: model updates", () => {
     assert.deepStrictEqual(loadCatalog(env).providers.fake.blocked, {});
   });
 
+  it("surfaces the provider error for a mistyped id instead of running another line", async () => {
+    provider.listed = ["glm-5.3", "kimi-k3"];
+    provider.served = new Set(provider.listed);
+
+    const res = await post(shimUrl, { model: "fake/typo-model-7", input: "hi" });
+    assert.strictEqual(res.status, 404);
+    assert.deepStrictEqual(provider.chatCalls, ["typo-model-7"]);
+    assert.deepStrictEqual(loadCatalog(env).providers.fake.blocked, {});
+  });
+
   it("never substitutes under the pin policy", async () => {
     env.ANYMODEL_MODEL_UPDATES = "pin";
     provider.listed = ["glm-5.3"];
