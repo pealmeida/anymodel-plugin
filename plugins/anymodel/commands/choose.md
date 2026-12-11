@@ -20,15 +20,16 @@ Semantic chain:
 
 2. Determine provider/model.
    - First preserve any explicit `--model <provider/model>` argument.
-   - Also accept natural forms like `with zai/glm-5.2`, `using ollama/qwen3-coder`, or `on opencode-go/kimi`.
+   - Also accept natural forms like `with zai/@flagship`, `using zai/glm@latest`, or `on opencode-go/kimi-k3`.
+   - Selectors are valid and must be passed through unchanged: `<provider>/@<tier>` and `<provider>/<line>@latest`. The runtime resolves them to the provider's current model.
    - If an exact `<provider>/<model>` is not present, run:
      ```bash
      node "${CLAUDE_PLUGIN_ROOT}/scripts/companion.mjs" models --json
      ```
    - Parse the JSON. Ignore providers with `ok: false` or an empty `models` list.
    - If no usable provider/model is available, stop and return the models output verbatim, then tell the user to run `/anymodel:setup`.
-   - If the user named a provider but not a model, ask them to choose one reachable model for that provider.
-   - If the user named neither provider nor model, ask them to choose from the most useful reachable options. Prefer showing up to three concrete choices as `<provider>/<model>`, using the provider/model names exactly as returned by `models --json`.
+   - If the user named a provider but not a model, ask them to choose one option for that provider: its tier slots first (`<provider>/@<tier>`, shown with the model each currently points at, from `slots` in the JSON), then reachable models.
+   - If the user named neither provider nor model, ask them to choose from the most useful reachable options. Prefer showing up to three choices, tier slots (`<provider>/@<tier>`) before raw `<provider>/<model>` ids, using names exactly as returned by `models --json`. Slots keep working when the provider ships or retires models.
 
 3. Determine the engine.
    - Preserve any explicit `--engine <id>`.

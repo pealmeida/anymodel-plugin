@@ -12,17 +12,18 @@ Raw user request:
 Selection rules:
 
 - If the request contains `--model <provider/model>`, preserve it and skip model selection.
-- If it contains a natural model token such as `zai/glm-5.2`, `ollama/qwen3-coder`, or `opencode-go/kimi`, convert that to `--model <token>`.
+- If it contains a natural model token such as `zai/@flagship`, `zai/glm@latest`, or `opencode-go/kimi-k3`, convert that to `--model <token>`.
+- Selectors are valid model tokens and must be passed through unchanged: `<provider>/@<tier>` (for example `zai/@flagship`, `zai/@fast`) and `<provider>/<line>@latest` (for example `zai/glm@latest`). The runtime resolves them to the provider's current model.
 - If it contains only a provider id, run:
   ```bash
   node "${CLAUDE_PLUGIN_ROOT}/scripts/companion.mjs" models --provider <provider> --json
   ```
-  Then ask the user to choose one reachable model returned for that provider.
+  Then ask the user to choose one option for that provider: list its tier slots first, as `<provider>/@<tier>` with the model each currently points at (from `slots` in the JSON), then reachable models.
 - If it contains no provider/model, run:
   ```bash
   node "${CLAUDE_PLUGIN_ROOT}/scripts/companion.mjs" models --json
   ```
-  Then ask the user to choose from up to three reachable `<provider>/<model>` options.
+  Then ask the user to choose from up to three options. Prefer tier slots (`<provider>/@<tier>`, shown with the model each currently points at, from `slots` in the JSON) over raw model ids, because slots keep working when the provider ships or retires models.
 - Ignore providers where `ok` is false or no models are returned.
 - If no reachable model exists, return the models output verbatim and tell the user to run `/anymodel:setup`.
 

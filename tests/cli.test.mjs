@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -11,9 +13,13 @@ const COMPANION = path.resolve(__dirname, "../plugins/anymodel/scripts/companion
 // live API call, regardless of what the developer's environment exports.
 const CREDENTIAL_ENV_KEYS = ["ANYMODEL_ENV_FILE", "ZAI_API_KEY", "OLLAMA_API_KEY", "OPENCODE_API_KEY"];
 
+const HERMETIC_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "anymodel-test-cache-"));
+
 function hermeticEnv() {
   const env = { ...process.env };
   for (const key of CREDENTIAL_ENV_KEYS) delete env[key];
+  // Keep the model catalog cache out of the developer's real cache directory.
+  env.ANYMODEL_CACHE_DIR = HERMETIC_CACHE_DIR;
   return env;
 }
 
@@ -85,6 +91,61 @@ describe("companion.mjs CLI", () => {
       const result = runCompanion(["models", "--help"]);
       assert.strictEqual(result.status, 0);
       assert.ok(result.stdout.includes("Usage:"));
+    });
+  });
+
+  describe("resolve", () => {
+    const cacheEnv = () => ({ ANYMODEL_CACHE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "anymodel-cli-")) });
+
+    it("prints usage without a spec", () => {
+      const result = runCompanion(["resolve"]);
+      assert.strictEqual(result.status, 0);
+      assert.ok(result.stdout.includes("Usage: companion.mjs resolve"));
+    });
+
+    it("passes an exact id through when no catalog is available", () => {
+      const result = runCompanion(["resolve", "zai/glm-5.4", "--json"], cacheEnv());
+      assert.strictEqual(result.status, 0);
+      const parsed = JSON.parse(result.stdout);
+      assert.strictEqual(parsed.resolved, "zai/glm-5.4");
+      assert.strictEqual(parsed.changed, false);
+      assert.strictEqual(parsed.policy, "heal");
+    });
+
+    it("fails clearly for a selector when the provider key is missing", () => {
+      const result = runCompanion(["resolve", "zai/@flagship"], cacheEnv());
+      assert.notStrictEqual(result.status, 0);
+      assert.ok(result.stderr.includes('no model catalog for provider "zai"'));
+      assert.ok(result.stderr.includes("ZAI_API_KEY"));
+    });
+
+    it("resolves from a cached catalog without a key", () => {
+      const env = cacheEnv();
+      const now = new Date().toISOString();
+      fs.writeFileSync(
+        path.join(env.ANYMODEL_CACHE_DIR, "catalog.json"),
+        JSON.stringify({
+          version: 1,
+          providers: {
+            zai: {
+              fetchedAt: now,
+              models: { "glm-5.3": { firstSeen: now }, "glm-5.4": { firstSeen: now }, "glm-5.3-flash": { firstSeen: now } },
+              removed: { "glm-5.2": { removedAt: now } },
+              blocked: {},
+              slots: {}
+            }
+          },
+          metadata: {},
+          events: []
+        })
+      );
+
+      const flagship = JSON.parse(runCompanion(["resolve", "zai/@flagship", "--json"], env).stdout);
+      assert.strictEqual(flagship.resolved, "zai/glm-5.4");
+      const fast = JSON.parse(runCompanion(["resolve", "zai/@fast", "--json"], env).stdout);
+      assert.strictEqual(fast.resolved, "zai/glm-5.3-flash");
+      const healed = JSON.parse(runCompanion(["resolve", "zai/glm-5.2", "--json"], env).stdout);
+      assert.deepStrictEqual([healed.resolved, healed.reason], ["zai/glm-5.4", "replaced-removed"]);
     });
   });
 

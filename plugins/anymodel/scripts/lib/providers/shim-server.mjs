@@ -10,6 +10,7 @@ import http from "node:http";
 
 import { buildChatRequest, ChatToResponsesTranslator } from "./shim.mjs";
 import { resolveModelProvider, loadRegistry } from "./registry.mjs";
+import { confirmReplacement, findReplacement, isModelUnavailableError, resolveModelSpec } from "./resolve.mjs";
 import { buildProviderHeaders } from "./session.mjs";
 
 function sendJson(res, status, body) {
@@ -32,6 +33,12 @@ function readRequestBody(req) {
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     req.on("error", reject);
   });
+}
+
+/** Emit an informational line through either logger shape (function or `{ info }`). */
+function note(log, message) {
+  if (typeof log === "function") log(message);
+  else log?.info?.(message);
 }
 
 /** Strip the provider prefix (`zai/glm-5.2` -> `glm-5.2`). */
@@ -95,7 +102,7 @@ async function streamResponses(upstream, res, model, log) {
   res.end();
 }
 
-async function handleResponses(req, res, { env, log }) {
+async function handleResponses(req, res, { env, log, registry: registryOverride }) {
   const raw = await readRequestBody(req);
   let body;
   try {
@@ -105,14 +112,13 @@ async function handleResponses(req, res, { env, log }) {
     return;
   }
 
-  const registry = loadRegistry();
+  const registry = registryOverride ?? loadRegistry();
   const resolved = resolveModelProvider(body.model, registry);
   if (!resolved) {
     sendError(res, 400, `Unknown model prefix: ${String(body.model ?? "")}.`, "invalid_request_error", { param: "model" });
     return;
   }
   const { providerId, provider } = resolved;
-  const upstreamModel = upstreamModelOf(body.model);
 
   const apiKey = env[provider.env_key];
   if (!apiKey) {
@@ -120,7 +126,18 @@ async function handleResponses(req, res, { env, log }) {
     return;
   }
 
-  const chatReq = buildChatRequest(body, { ...provider, id: providerId }, upstreamModel);
+  // Selectors (`zai/@flagship`, `zai/glm@latest`) and retired ids are resolved
+  // against the provider catalog; the client keeps seeing the name it sent.
+  let upstreamModel;
+  try {
+    const resolution = await resolveModelSpec(body.model, { env, registry });
+    upstreamModel = upstreamModelOf(resolution.resolved);
+    if (resolution.notice) note(log, `model: ${resolution.notice}`);
+  } catch (err) {
+    sendError(res, 400, err?.message ?? String(err), "invalid_request_error", { param: "model" });
+    return;
+  }
+
   const url = String(provider.base_url).replace(/\/$/, "") + "/chat/completions";
   const controller = new AbortController();
 
@@ -129,14 +146,41 @@ async function handleResponses(req, res, { env, log }) {
 
   const headers = buildProviderHeaders(providerId, apiKey, { userAgent: "anymodel-shim", env });
 
-  let upstream;
-  try {
-    upstream = await fetch(url, {
+  let chatReq;
+  const callUpstream = (model) => {
+    chatReq = buildChatRequest(body, { ...provider, id: providerId }, model);
+    return fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(chatReq),
       signal: controller.signal
     });
+  };
+
+  let upstream;
+  let errorText = "";
+  try {
+    upstream = await callUpstream(upstreamModel);
+
+    // The provider says the model itself is gone or not on this plan: retry
+    // once on its catalog replacement. The rejected model is recorded as
+    // blocked only after the replacement answers.
+    if (!upstream.ok) {
+      errorText = await upstream.text().catch(() => "");
+      if (isModelUnavailableError(upstream.status, errorText)) {
+        const replacement = await findReplacement(body.model, upstreamModel, { env, registry });
+        if (replacement) {
+          const retry = await callUpstream(replacement.modelId);
+          if (retry.ok) {
+            note(log, `model: ${providerId}/${upstreamModel} unavailable -> ${replacement.resolved}`);
+            confirmReplacement(providerId, upstreamModel, `HTTP ${upstream.status}: ${errorText}`, { env });
+            upstream = retry;
+          } else {
+            await retry.text().catch(() => "");
+          }
+        }
+      }
+    }
   } catch (err) {
     req.off("close", onClose);
     if (controller.signal.aborted) {
@@ -148,7 +192,7 @@ async function handleResponses(req, res, { env, log }) {
   }
 
   if (!upstream.ok) {
-    const text = await upstream.text().catch(() => "");
+    const text = errorText;
     req.off("close", onClose);
     let errBody;
     try {
@@ -195,10 +239,12 @@ async function handleResponses(req, res, { env, log }) {
  * @param {number} [opts.port=4001] Listen port.
  * @param {string} [opts.host="127.0.0.1"] Listen host.
  * @param {Record<string,string>} [opts.env=process.env] Source for provider API keys.
- * @param {object} [opts.log] Optional structured logger (e.g. pino); only `debug` is used.
+ * @param {object|Function} [opts.log] Optional logger: a `(message) => void` function or a
+ *   structured logger (e.g. pino); `debug` and `info` are used.
+ * @param {object} [opts.registry] Provider registry override (defaults to the shipped registry).
  * @returns {import("node:http").Server} The started HTTP server.
  */
-export function startShimServer({ port = 4001, host = "127.0.0.1", env = process.env, log } = {}) {
+export function startShimServer({ port = 4001, host = "127.0.0.1", env = process.env, log, registry } = {}) {
   const server = http.createServer(async (req, res) => {
     const pathname = new URL(req.url, "http://localhost").pathname;
     try {
@@ -207,7 +253,7 @@ export function startShimServer({ port = 4001, host = "127.0.0.1", env = process
         return;
       }
       if (req.method === "POST" && pathname === "/v1/responses") {
-        await handleResponses(req, res, { env, log });
+        await handleResponses(req, res, { env, log, registry });
         return;
       }
       sendError(res, 404, `Not found: ${req.method} ${pathname}`, "not_found");
